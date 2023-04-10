@@ -100,7 +100,39 @@ int32_t ColorDrmBlobFactory::gm(const GsInterfaceType::IDpp::GmData::ConfigType 
 
 int32_t ColorDrmBlobFactory::dtm(const GsInterfaceType::IDpp::DtmData::ConfigType *config,
                                  DrmDevice *drm, uint32_t &blobId) {
-    // TODO b/238217456: libdisplaycolor:Add Zuma support: DPUF
+    hdr_tm_data_v2p2 tmData;
+
+    if (config == nullptr) {
+        ALOGE("no dpp DTM config");
+        return -EINVAL;
+    }
+
+    if ((config->tf_data.posx.size() != 2 * DRM_SAMSUNG_HDR_TM_V2P2_LUT_LEN) ||
+        (config->tf_data.posy.size() != 2 * DRM_SAMSUNG_HDR_TM_V2P2_LUT_LEN)) {
+        ALOGE("%s: dtm pos size (%zu, %zu)", __func__, config->tf_data.posx.size(),
+              config->tf_data.posy.size());
+        return -EINVAL;
+    }
+
+    for (uint32_t i = 0; i < DRM_SAMSUNG_HDR_TM_V2P2_LUT_LEN; i++) {
+        tmData.ts[i].even = config->tf_data.posx[2 * i];
+        tmData.ts[i].odd = config->tf_data.posx[2 * i + 1];
+        tmData.vs[i].even = config->tf_data.posy[2 * i];
+        tmData.vs[i].odd = config->tf_data.posy[2 * i + 1];
+    }
+    tmData.coeff_00 = config->coeff_r;
+    tmData.coeff_01 = config->coeff_g;
+    tmData.coeff_02 = config->coeff_b;
+    tmData.ymix_tf = config->ymix_tf;
+    tmData.ymix_vf = config->ymix_vf;
+    tmData.ymix_slope = config->ymix_slope;
+    tmData.ymix_dv = config->ymix_dv;
+
+    int ret = drm->CreatePropertyBlob(&tmData, sizeof(tmData), &blobId);
+    if (ret) {
+        ALOGE("Failed to create tmData blob %d", ret);
+        return ret;
+    }
     return NO_ERROR;
 }
 
