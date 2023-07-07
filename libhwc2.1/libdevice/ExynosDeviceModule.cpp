@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019 The Android Open Source Project
+ * Copyright (C) 2022 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,37 +16,51 @@
 
 #include "ExynosDeviceModule.h"
 
-#include "ExynosDisplayDrmInterfaceModule.h"
+#include <aidl/android/hardware/graphics/common/Dataspace.h>
+#include <aidl/android/hardware/graphics/common/PixelFormat.h>
 
-extern struct exynos_hwc_control exynosHWCControl;
+using DisplayPixelFormat = aidl::android::hardware::graphics::common::PixelFormat;
+using Dataspace = aidl::android::hardware::graphics::common::Dataspace;
 
-using namespace zuma;
+namespace zuma {
 
-ExynosDeviceModule::ExynosDeviceModule() : ExynosDevice(), mDisplayColorLoader(DISPLAY_COLOR_LIB) {
-    exynosHWCControl.skipStaticLayers = false;
+ExynosDeviceModule::ExynosDeviceModule() {}
 
-    std::vector<displaycolor::DisplayInfo> display_info;
-    for (uint32_t i = 0; i < mDisplays.size(); i++) {
-        ExynosDisplay* display = mDisplays[i];
-        ExynosDisplayDrmInterfaceModule* moduleDisplayInterface =
-                (ExynosDisplayDrmInterfaceModule*)(display->mDisplayInterface.get());
+ExynosDeviceModule::~ExynosDeviceModule() {}
 
-        if (display->mType == HWC_DISPLAY_PRIMARY) {
-            moduleDisplayInterface->getDisplayInfo(display_info);
-        }
+const ExynosDeviceModule::SupportedBufferCombinations overlay_caps_rgb =
+        {{
+
+                 DisplayPixelFormat::RGBA_8888, DisplayPixelFormat::RGBX_8888,
+                 DisplayPixelFormat::RGB_888, DisplayPixelFormat::RGB_565,
+                 DisplayPixelFormat::BGRA_8888, DisplayPixelFormat::RGBA_FP16,
+                 DisplayPixelFormat::RGBA_1010102, DisplayPixelFormat::R_8},
+         {Dataspace::STANDARD_BT2020, Dataspace::STANDARD_BT709, Dataspace::STANDARD_DCI_P3},
+         {Dataspace::TRANSFER_UNSPECIFIED, Dataspace::TRANSFER_LINEAR, Dataspace::TRANSFER_SRGB,
+          Dataspace::TRANSFER_SMPTE_170M, Dataspace::TRANSFER_GAMMA2_2,
+          Dataspace::TRANSFER_GAMMA2_6, Dataspace::TRANSFER_GAMMA2_8, Dataspace::TRANSFER_ST2084,
+          Dataspace::TRANSFER_HLG},
+         {Dataspace::RANGE_FULL}};
+
+const ExynosDeviceModule::SupportedBufferCombinations overlay_caps_yuv =
+        {{DisplayPixelFormat::YCRCB_420_SP, DisplayPixelFormat::YV12,
+          DisplayPixelFormat::YCBCR_P010},
+         {Dataspace::STANDARD_BT2020, Dataspace::STANDARD_BT709, Dataspace::STANDARD_DCI_P3},
+         {Dataspace::TRANSFER_UNSPECIFIED, Dataspace::TRANSFER_LINEAR, Dataspace::TRANSFER_SRGB,
+          Dataspace::TRANSFER_SMPTE_170M, Dataspace::TRANSFER_GAMMA2_2,
+          Dataspace::TRANSFER_GAMMA2_6, Dataspace::TRANSFER_GAMMA2_8, Dataspace::TRANSFER_ST2084,
+          Dataspace::TRANSFER_HLG},
+         {Dataspace::RANGE_FULL, Dataspace::RANGE_LIMITED}};
+
+int32_t ExynosDeviceModule::getOverlaySupport(OverlayProperties* caps) {
+    if (caps == nullptr) {
+        ALOGE("%s:: no caps pointer", __func__);
+        return NO_ERROR;
     }
-    initDisplayColor(display_info);
-}
+    caps->combinations.push_back(overlay_caps_rgb);
+    caps->combinations.push_back(overlay_caps_yuv);
 
-ExynosDeviceModule::~ExynosDeviceModule() {
-}
-
-int ExynosDeviceModule::initDisplayColor(
-        const std::vector<displaycolor::DisplayInfo>& display_info) {
-    mDisplayColorInterface = mDisplayColorLoader.GetDisplayColorGS101(display_info);
-    if (mDisplayColorInterface == nullptr) {
-        ALOGW("%s failed to load displaycolor", __func__);
-    }
-
+    caps->supportMixedColorSpaces = supportMixedColorSpaces;
     return NO_ERROR;
 }
+} // namespace zuma
