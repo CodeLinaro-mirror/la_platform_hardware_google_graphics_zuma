@@ -14,20 +14,22 @@
  * limitations under the License.
  */
 
+#define ATRACE_TAG (ATRACE_TAG_GRAPHICS | ATRACE_TAG_HAL)
+
 #include "ExynosPrimaryDisplayModule.h"
 
 #include <cutils/properties.h>
 
 #include "ExynosHWCHelper.h"
 
-#define OP_MANAGER_LOGD(msg, ...)                                                          \
-    ALOGD("[%s] OperationRateManager::%s:" msg, mDisplay->mDisplayName.string(), __func__, \
+#define OP_MANAGER_LOGD(msg, ...)                                                         \
+    ALOGD("[%s] OperationRateManager::%s:" msg, mDisplay->mDisplayName.c_str(), __func__, \
           ##__VA_ARGS__)
-#define OP_MANAGER_LOGI(msg, ...)                                                          \
-    ALOGI("[%s] OperationRateManager::%s:" msg, mDisplay->mDisplayName.string(), __func__, \
+#define OP_MANAGER_LOGI(msg, ...)                                                         \
+    ALOGI("[%s] OperationRateManager::%s:" msg, mDisplay->mDisplayName.c_str(), __func__, \
           ##__VA_ARGS__)
-#define OP_MANAGER_LOGE(msg, ...)                                                          \
-    ALOGE("[%s] OperationRateManager::%s:" msg, mDisplay->mDisplayName.string(), __func__, \
+#define OP_MANAGER_LOGE(msg, ...)                                                         \
+    ALOGE("[%s] OperationRateManager::%s:" msg, mDisplay->mDisplayName.c_str(), __func__, \
           ##__VA_ARGS__)
 
 using namespace zuma;
@@ -53,31 +55,23 @@ int32_t ExynosPrimaryDisplayModule::validateWinConfigData()
     return ExynosDisplay::validateWinConfigData();
 }
 
-int32_t ExynosPrimaryDisplayModule::OperationRateManager::getOperationRate() {
-    std::string op_rate_str;
-
+int32_t ExynosPrimaryDisplayModule::OperationRateManager::getTargetOperationRate() const {
     if (mDisplayPowerMode == HWC2_POWER_MODE_DOZE ||
         mDisplayPowerMode == HWC2_POWER_MODE_DOZE_SUSPEND) {
         return LP_OP_RATE;
-    } else if (readLineFromFile(mSysfsPath, op_rate_str, '\n') != OK) {
-        OP_MANAGER_LOGE("failed to read %s", mSysfsPath.c_str());
-        return 0;
+    } else {
+        return mDisplayTargetOperationRate;
     }
-    return !op_rate_str.empty() ? std::atoi(op_rate_str.c_str()) : 0;
 }
 
-int32_t ExynosPrimaryDisplayModule::OperationRateManager::setOperationRate(const int32_t rate) {
-    if (!mDisplayActiveOperationRate || mDisplayActiveOperationRate == rate) return NO_ERROR;
+int32_t ExynosPrimaryDisplayModule::OperationRateManager::setTargetOperationRate(
+        const int32_t rate) {
+    if (mDisplayTargetOperationRate == rate) return NO_ERROR;
 
-    int32_t ret = writeIntToFile(mSysfsPath.c_str(), rate);
-    if (ret == NO_ERROR) {
-        mDisplayActiveOperationRate = rate;
-        OP_MANAGER_LOGI("succeed to write operation rate %d", rate);
-    } else {
-        OP_MANAGER_LOGE("failed to write operation rate %d", rate);
-    }
+    OP_MANAGER_LOGI("set target operation rate %d", rate);
+    mDisplayTargetOperationRate = rate;
 
-    return ret;
+    return NO_ERROR;
 }
 
 ExynosPrimaryDisplayModule::OperationRateManager::OperationRateManager(
@@ -93,8 +87,7 @@ ExynosPrimaryDisplayModule::OperationRateManager::OperationRateManager(
         mDisplayPowerMode(HWC2_POWER_MODE_ON),
         mDisplayLowBatteryModeEnabled(false) {
     mDisplayNsMinDbv = property_get_int32("vendor.primarydisplay.op.ns_min_dbv", 0);
-    mDisplayActiveOperationRate = mDisplayHsOperationRate;
-    mSysfsPath = mDisplay->getPanelSysfsPath(DisplayType::DISPLAY_PRIMARY) + "op_hz";
+    mDisplayTargetOperationRate = mDisplayHsOperationRate;
     OP_MANAGER_LOGI("Op Rate: NS=%d HS=%d NsMinDbv=%d", mDisplayNsOperationRate,
                     mDisplayHsOperationRate, mDisplayNsMinDbv);
 }
@@ -103,8 +96,14 @@ ExynosPrimaryDisplayModule::OperationRateManager::~OperationRateManager() {}
 
 int32_t ExynosPrimaryDisplayModule::OperationRateManager::onPeakRefreshRate(uint32_t rate) {
     Mutex::Autolock lock(mLock);
+    char rateStr[PROP_VALUE_MAX];
+    std::sprintf(rateStr, "%d", rate);
+
     OP_MANAGER_LOGD("rate=%d", rate);
     mDisplayPeakRefreshRate = rate;
+    if (property_set("persist.vendor.primarydisplay.op.peak_refresh_rate", rateStr) < 0) {
+        OP_MANAGER_LOGE("failed to set property persist.primarydisplay.op.peak_refresh_rate");
+    }
     return 0;
 }
 
@@ -128,6 +127,29 @@ int32_t ExynosPrimaryDisplayModule::OperationRateManager::onBrightness(uint32_t 
     if (dbv == 0 || mDisplayLastDbv == dbv) return 0;
     OP_MANAGER_LOGD("dbv=%d", dbv);
     mDisplayDbv = dbv;
+
+    /*
+        Update peak_refresh_rate from persist/vendor prop after a brightness change.
+        1. Otherwise there will be NS-HS-NS switch during the onPowerMode.
+        2. When constructor is called, persist property is not ready yet and returns 0.
+    */
+    if (!mDisplayPeakRefreshRate) {
+        char rateStr[PROP_VALUE_MAX];
+        int32_t vendorPeakRefreshRate = 0, persistPeakRefreshRate = 0;
+        if (property_get("persist.vendor.primarydisplay.op.peak_refresh_rate", rateStr, "0") >= 0 &&
+            atoi(rateStr) > 0) {
+            persistPeakRefreshRate = atoi(rateStr);
+            mDisplayPeakRefreshRate = persistPeakRefreshRate;
+        } else {
+            vendorPeakRefreshRate =
+                    property_get_int32("vendor.primarydisplay.op.peak_refresh_rate", 0);
+            mDisplayPeakRefreshRate = vendorPeakRefreshRate;
+        }
+
+        OP_MANAGER_LOGD("peak_refresh_rate=%d[vendor: %d|persist %d]", mDisplayPeakRefreshRate,
+                        vendorPeakRefreshRate, persistPeakRefreshRate);
+    }
+
     return updateOperationRateLocked(DispOpCondition::SET_DBV);
 }
 
@@ -170,18 +192,16 @@ int32_t ExynosPrimaryDisplayModule::OperationRateManager::updateOperationRateLoc
         desiredOpRate = mDisplayNsOperationRate;
     }
     // check blocking zone
-    if (mDisplayLastDbv < mDisplayNsMinDbv || dbv < mDisplayNsMinDbv) {
+    if (dbv < mDisplayNsMinDbv) {
         desiredOpRate = mDisplayHsOperationRate;
     }
 
-    if (mDisplayPowerMode == HWC2_POWER_MODE_ON) {
-        mDisplayActiveOperationRate = getOperationRate();
-    } else if (mDisplayPowerMode == HWC2_POWER_MODE_DOZE ||
-               mDisplayPowerMode == HWC2_POWER_MODE_DOZE_SUSPEND) {
-        mDisplayActiveOperationRate = LP_OP_RATE;
-        desiredOpRate = mDisplayActiveOperationRate;
+    if (mDisplayPowerMode == HWC2_POWER_MODE_DOZE ||
+        mDisplayPowerMode == HWC2_POWER_MODE_DOZE_SUSPEND) {
+        mDisplayTargetOperationRate = LP_OP_RATE;
+        desiredOpRate = mDisplayTargetOperationRate;
         effectiveOpRate = desiredOpRate;
-    } else {
+    } else if (mDisplayPowerMode != HWC2_POWER_MODE_ON) {
         return ret;
     }
 
@@ -191,29 +211,67 @@ int32_t ExynosPrimaryDisplayModule::OperationRateManager::updateOperationRateLoc
             (curRefreshRate <= mDisplayHsOperationRate))
             effectiveOpRate = mDisplayHsOperationRate;
     } else if (cond == DispOpCondition::PANEL_SET_POWER) {
+        if (mDisplayPowerMode == HWC2_POWER_MODE_ON) {
+            mDisplayTargetOperationRate = getTargetOperationRate();
+        }
         effectiveOpRate = desiredOpRate;
     } else if (cond == DispOpCondition::SET_DBV) {
         // TODO: tune brightness delta for different brightness curve and values
         int32_t delta = abs(dbv - mDisplayLastDbv);
-        if (delta > BRIGHTNESS_DELTA_THRESHOLD) effectiveOpRate = desiredOpRate;
+        if ((desiredOpRate == mDisplayHsOperationRate) || (delta > BRIGHTNESS_DELTA_THRESHOLD)) {
+            effectiveOpRate = desiredOpRate;
+        }
         mDisplayLastDbv = dbv;
-        if (effectiveOpRate > LP_OP_RATE && (effectiveOpRate != mDisplayActiveOperationRate)) {
+        if (effectiveOpRate > LP_OP_RATE && (effectiveOpRate != mDisplayTargetOperationRate)) {
             OP_MANAGER_LOGD("brightness delta=%d", delta);
         } else {
             return ret;
         }
     }
 
-    if (!mDisplay->isConfigSettingEnabled()) {
-        OP_MANAGER_LOGI("rate switching is disabled, skip op rate update");
+    if (!mDisplay->isConfigSettingEnabled() && effectiveOpRate == mDisplayNsOperationRate) {
+        OP_MANAGER_LOGI("rate switching is disabled, skip NS op rate update");
         return ret;
     } else if (effectiveOpRate > LP_OP_RATE) {
-        ret = setOperationRate(effectiveOpRate);
+        ret = setTargetOperationRate(effectiveOpRate);
     }
 
-    OP_MANAGER_LOGI("Op@%d(desired:%d) | Refresh@%d(peak:%d), Battery:%s, DBV:%d(NsMin:%d)",
-                    mDisplayActiveOperationRate, desiredOpRate, curRefreshRate,
+    OP_MANAGER_LOGI("Target@%d(desired:%d) | Refresh@%d(peak:%d), Battery:%s, DBV:%d(NsMin:%d)",
+                    mDisplayTargetOperationRate, desiredOpRate, curRefreshRate,
                     mDisplayPeakRefreshRate, mDisplayLowBatteryModeEnabled ? "Low" : "OK",
                     mDisplayLastDbv, mDisplayNsMinDbv);
     return ret;
+}
+
+void ExynosPrimaryDisplayModule::checkPreblendingRequirement() {
+    if (!hasDisplayColor()) {
+        DISPLAY_LOGD(eDebugTDM, "%s is skipped because of no displaycolor", __func__);
+        return;
+    }
+
+    String8 log;
+    int count = 0;
+
+    auto checkPreblending = [&](const int idx, ExynosMPPSource* mppSrc) -> int {
+        auto* colorManager = getColorManager();
+        if (!colorManager) return false;
+        auto& dpp = colorManager->getDppForLayer(mppSrc);
+        mppSrc->mNeedPreblending =
+                dpp.EotfLut().enable | dpp.Gm().enable | dpp.Dtm().enable | dpp.OetfLut().enable;
+        if (hwcCheckDebugMessages(eDebugTDM)) {
+            log.appendFormat(" i=%d,pb(%d-%d,%d,%d,%d)", idx, mppSrc->mNeedPreblending,
+                             dpp.EotfLut().enable, dpp.Gm().enable, dpp.Dtm().enable,
+                             dpp.OetfLut().enable);
+        }
+        return mppSrc->mNeedPreblending;
+    };
+
+    // for client target
+    count += checkPreblending(-1, &mClientCompositionInfo);
+
+    // for normal layers
+    for (size_t i = 0; i < mLayers.size(); ++i) {
+        count += checkPreblending(i, mLayers[i]);
+    }
+    DISPLAY_LOGD(eDebugTDM, "disp(%d),cnt=%d%s", mDisplayId, count, log.c_str());
 }
