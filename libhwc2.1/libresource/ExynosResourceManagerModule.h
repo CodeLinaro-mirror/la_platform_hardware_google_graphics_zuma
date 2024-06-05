@@ -26,26 +26,34 @@ class ExynosResourceManagerModule : public gs201::ExynosResourceManagerModule {
         ExynosResourceManagerModule(ExynosDevice *device);
         ~ExynosResourceManagerModule();
 
-    public:
         /* TDM (Time-Division Multiplexing) based Resource Management */
         virtual bool isHWResourceAvailable(ExynosDisplay *display, ExynosMPP *currentMPP,
                                            ExynosMPPSource *mppSrc);
-        virtual uint32_t setDisplaysTDMInfo();
-        virtual uint32_t initDisplaysTDMInfo();
+        virtual uint32_t setDisplaysTDMInfo(ExynosDisplay* mainDisp, ExynosDisplay* minorDisp);
         virtual uint32_t calculateHWResourceAmount(ExynosDisplay *display, ExynosMPPSource *mppSrc);
         virtual int32_t otfMppReordering(ExynosDisplay *display, ExynosMPPVector &otfMPPs,
                                          struct exynos_image &src, struct exynos_image &dst);
 
         bool isOverlapped(ExynosDisplay *display, ExynosMPPSource *current,
                           ExynosMPPSource *compare);
-        uint32_t getAmounts(ExynosDisplay *display, ExynosMPP *otfMPP, uint32_t currentBlockId,
-                            ExynosMPPSource *compare, ExynosMPPSource *current,
-                            std::map<tdm_attr_t, uint32_t> &amounts);
+        uint32_t getAmounts(ExynosDisplay* display, uint32_t currentBlockId, uint32_t currentAXIId,
+                            ExynosMPP* compOtfMPP, ExynosMPPSource* curSrc,
+                            ExynosMPPSource* compSrc,
+                            std::array<uint32_t, TDM_ATTR_MAX>& DPUFAmounts,
+                            std::array<uint32_t, TDM_ATTR_MAX>& AXIAmounts);
         bool checkTDMResource(ExynosDisplay *display, ExynosMPP *currentMPP,
                               ExynosMPPSource *mppSrc);
-
-    public:
         const std::map<HWResourceIndexes, HWResourceAmounts_t> *mHWResourceTables = nullptr;
+        void setupHWResource(const tdm_attr_t& tdmAttrId, const String8& name,
+                             const DPUblockId_t& blkId, const AXIPortId_t& axiId,
+                             ExynosDisplay* mainDisp, ExynosDisplay* minorDisp,
+                             const ConstraintRev_t& constraintsRev);
+        virtual bool isAssignable(ExynosMPP* candidateMPP, ExynosDisplay* display,
+                                  struct exynos_image& src, struct exynos_image& dst,
+                                  ExynosMPPSource* mppSrc);
+
+    private:
+        ConstraintRev_t mConstraintRev;
 };
 
 }  // namespace zuma

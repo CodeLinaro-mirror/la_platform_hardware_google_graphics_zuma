@@ -16,7 +16,10 @@
 
 #include "ExynosResourceManagerModule.h"
 
+#include <cutils/properties.h>
+
 #include <list>
+#include <utility>
 
 #include "ExynosLayer.h"
 
@@ -37,62 +40,79 @@ ExynosResourceManagerModule::ExynosResourceManagerModule(ExynosDevice *device)
 {
     // HW Resource Table for TDM based allocation
     mHWResourceTables = &HWResourceTables;
-    // TODO (b/266048745): Revert once G2D HDR code for zuma is merged
-    mM2mMPPs.clear();
+
+    char value[PROPERTY_VALUE_MAX];
+    property_get("ro.boot.hw.soc.rev", value, "2");
+    const int socRev = atoi(value);
+    mConstraintRev = socRev < 2 ? CONSTRAINT_A0 : CONSTRAINT_B0;
+    HWAttrs.at(TDM_ATTR_WCG).loadSharing =
+            (mConstraintRev == CONSTRAINT_A0) ? LS_DPUF : LS_DPUF_AXI;
+    ALOGD("%s(): ro.boot.hw.soc.rev=%s ConstraintRev=%d", __func__, value, mConstraintRev);
 }
 
 ExynosResourceManagerModule::~ExynosResourceManagerModule() {}
 
 bool ExynosResourceManagerModule::checkTDMResource(ExynosDisplay *display, ExynosMPP *currentMPP,
                                                    ExynosMPPSource *mppSrc) {
-    std::map<tdm_attr_t, uint32_t> accumulatedAmount;
-    uint32_t currentBlockId = currentMPP->getHWBlockId();
+    std::array<uint32_t, TDM_ATTR_MAX> accumulatedDPUFAmount{};
+    std::array<uint32_t, TDM_ATTR_MAX> accumulatedDPUFAXIAmount{};
+    const uint32_t blkId = currentMPP->getHWBlockId();
+    const uint32_t axiId = currentMPP->getAXIPortId();
     HDEBUGLOGD(eDebugTDM, "%s : %p trying to assign to %s, compare with layers", __func__,
-               mppSrc->mSrcImg.bufferHandle, currentMPP->mName.string());
-    for (auto layer : display->mLayers) {
-        ExynosMPP *otfMPP = layer->mOtfMPP;
-        if (!otfMPP) continue;
-        getAmounts(display, otfMPP, currentBlockId, layer, mppSrc, accumulatedAmount);
+               mppSrc->mSrcImg.bufferHandle, currentMPP->mName.c_str());
+    ExynosLayer *layer = (mppSrc->mSourceType == MPP_SOURCE_LAYER) ? (ExynosLayer *)mppSrc : nullptr;
+
+    for (auto compLayer : display->mLayers) {
+        ExynosMPP *otfMPP = compLayer->mOtfMPP;
+        if (!otfMPP || layer == compLayer) continue;
+        getAmounts(display, blkId, axiId, otfMPP, mppSrc, compLayer,
+                   accumulatedDPUFAmount, accumulatedDPUFAXIAmount);
     }
 
     if (display->mExynosCompositionInfo.mHasCompositionLayer) {
         HDEBUGLOGD(eDebugTDM,
                    "%s : %p trying to assign to %s, compare with ExynosComposition Target buffer",
-                   __func__, mppSrc->mSrcImg.bufferHandle, currentMPP->mName.string());
+                   __func__, mppSrc->mSrcImg.bufferHandle, currentMPP->mName.c_str());
         ExynosMPP *otfMPP = display->mExynosCompositionInfo.mOtfMPP;
         if (otfMPP)
-            getAmounts(display, otfMPP, currentBlockId, &display->mExynosCompositionInfo, mppSrc,
-                       accumulatedAmount);
+            getAmounts(display, blkId, axiId, otfMPP, mppSrc, &display->mExynosCompositionInfo,
+                       accumulatedDPUFAmount, accumulatedDPUFAXIAmount);
     }
 
     if (display->mClientCompositionInfo.mHasCompositionLayer) {
         HDEBUGLOGD(eDebugTDM,
                    "%s : %p trying to assign to %s, compare with ClientComposition Target buffer",
-                   __func__, mppSrc->mSrcImg.bufferHandle, currentMPP->mName.string());
+                   __func__, mppSrc->mSrcImg.bufferHandle, currentMPP->mName.c_str());
         ExynosMPP *otfMPP = display->mClientCompositionInfo.mOtfMPP;
         if (otfMPP)
-            getAmounts(display, otfMPP, currentBlockId, &display->mClientCompositionInfo, mppSrc,
-                       accumulatedAmount);
+            getAmounts(display, blkId, axiId, otfMPP, mppSrc, &display->mClientCompositionInfo,
+                       accumulatedDPUFAmount, accumulatedDPUFAXIAmount);
     }
 
-    DisplayTDMInfo::ResourceAmount_t amount = {0};
     for (auto attr = HWAttrs.begin(); attr != HWAttrs.end(); attr++) {
+        const LoadSharing_t &loadSharing = attr->second.loadSharing;
         uint32_t currentAmount = mppSrc->getHWResourceAmount(attr->first);
-        amount = display->mDisplayTDMInfo[currentBlockId].getAvailableAmount(attr->first);
+        auto &accumulatedAmount =
+                (loadSharing == LS_DPUF) ? accumulatedDPUFAmount : accumulatedDPUFAXIAmount;
+        const auto &TDMInfoIdx =
+                std::make_pair(blkId,
+                               (loadSharing == LS_DPUF) ? AXI_DONT_CARE : axiId);
+        int32_t totalAmount =
+                display->mDisplayTDMInfo[TDMInfoIdx].getAvailableAmount(attr->first).totalAmount;
         HDEBUGLOGD(eDebugTDM,
-                   "%s, layer[%p] -> %s attr[%s], accumulated : %d, current : %d, total : %d",
-                   __func__, mppSrc->mSrcImg.bufferHandle, currentMPP->mName.string(),
-                   attr->second.string(), accumulatedAmount[attr->first], currentAmount,
-                   amount.totalAmount);
-        if (accumulatedAmount[attr->first] + currentAmount > amount.totalAmount) {
+                   "%s, layer[%p] -> %s attr[%s],ls=%d,accumulated:%d,current:%d,total: %d",
+                   __func__, mppSrc->mSrcImg.bufferHandle, currentMPP->mName.c_str(),
+                   attr->second.name.c_str(), loadSharing, accumulatedAmount[attr->first],
+                   currentAmount, totalAmount);
+        if (accumulatedAmount[attr->first] + currentAmount > totalAmount) {
             HDEBUGLOGD(eDebugTDM, "%s, %s could not assigned by attr[%s]", __func__,
-                       currentMPP->mName.string(), attr->second.string());
+                       currentMPP->mName.c_str(), attr->second.name.c_str());
             return false;
         }
     }
 
     HDEBUGLOGD(eDebugTDM, "%s : %p trying to assign to %s successfully", __func__,
-               mppSrc->mSrcImg.bufferHandle, currentMPP->mName.string());
+               mppSrc->mSrcImg.bufferHandle, currentMPP->mName.c_str());
     return true;
 }
 
@@ -116,7 +136,7 @@ bool ExynosResourceManagerModule::isHWResourceAvailable(ExynosDisplay *display,
     if (overlappedLayers.size()) {
         HDEBUGLOGD(eDebugTDM,
                    "%s : %p trying to assign to %s, check its overlapped layers(%zu) status",
-                   __func__, mppSrc->mSrcImg.bufferHandle, currentMPP->mName.string(),
+                   __func__, mppSrc->mSrcImg.bufferHandle, currentMPP->mName.c_str(),
                    overlappedLayers.size());
 
         for (auto &overlappedLayer : overlappedLayers) {
@@ -130,105 +150,100 @@ bool ExynosResourceManagerModule::isHWResourceAvailable(ExynosDisplay *display,
     return true;
 }
 
-uint32_t ExynosResourceManagerModule::setDisplaysTDMInfo()
-{
-    ExynosDisplay *addedDisplay = nullptr;
-
-    /*
-     * Checking display connections,
-     * Assume that WFD and External are not connected at the same time
-     * If non-primary display is connected, primary display's HW resource is looted
-     */
-    for (auto &display : mDisplays) {
-        if (display->mType == HWC_DISPLAY_PRIMARY) continue;
-        if (display->isEnabled()) {
-            addedDisplay = display;
-            break;
+void ExynosResourceManagerModule::setupHWResource(const tdm_attr_t& tdmAttrId, const String8& name,
+                                                  const DPUblockId_t& blkId,
+                                                  const AXIPortId_t& axiId, ExynosDisplay* mainDisp,
+                                                  ExynosDisplay* minorDisp,
+                                                  const ConstraintRev_t& constraintsRev) {
+    const auto& resourceIdx = HWResourceIndexes(tdmAttrId, blkId, axiId, constraintsRev);
+    const auto &iter = mHWResourceTables->find(resourceIdx);
+    if (iter != mHWResourceTables->end()) {
+        auto &hwResource = iter->second;
+        const auto &TDMInfoIdx = (HWAttrs.at(tdmAttrId).loadSharing == LS_DPUF)
+                ? std::make_pair(blkId, AXI_DONT_CARE)
+                : std::make_pair(blkId, axiId);
+        if (mainDisp != nullptr) {
+            const uint32_t mainAmount = (minorDisp != nullptr)
+                    ? hwResource.mainAmount
+                    : hwResource.mainAmount + hwResource.minorAmount;
+            mainDisp->mDisplayTDMInfo[TDMInfoIdx]
+                    .initTDMInfo(DisplayTDMInfo::ResourceAmount_t{mainAmount}, tdmAttrId);
         }
+        if (minorDisp != nullptr) {
+            const uint32_t minorAmount = hwResource.minorAmount;
+            minorDisp->mDisplayTDMInfo[TDMInfoIdx]
+                    .initTDMInfo(DisplayTDMInfo::ResourceAmount_t{minorAmount}, tdmAttrId);
+        }
+    } else {
+        ALOGW("(%s): cannot find resource for %s", resourceIdx.toString8().c_str(), name.c_str());
     }
+}
 
+uint32_t ExynosResourceManagerModule::setDisplaysTDMInfo(ExynosDisplay* mainDisp,
+                                                         ExynosDisplay* minorDisp) {
     /*
-     * Update Primary's resource amount. primary = total - loot(other display's HW resource)
-     * Other's aready defined at initDisplaysTDMInfo()
+     * Update main/minor display resource amount
+     * If only one display exists, all TDM resources are allocated for the only display.
      */
-    ExynosDisplay *primaryDisplay = getDisplay(getDisplayId(HWC_DISPLAY_PRIMARY, 0));
     for (auto attr = HWAttrs.begin(); attr != HWAttrs.end(); attr++) {
         for (auto blockId = DPUBlocks.begin(); blockId != DPUBlocks.end(); blockId++) {
-            if (mHWResourceTables->find(
-                        HWResourceIndexes(attr->first, blockId->first, primaryDisplay->mType)) !=
-                mHWResourceTables->end()) {
-                uint32_t total = mHWResourceTables
-                                         ->at(HWResourceIndexes(attr->first, blockId->first,
-                                                                primaryDisplay->mType))
-                                         .totalAmount;
-
-                if (addedDisplay != nullptr) {
-                    total = total -
-                            addedDisplay->mDisplayTDMInfo[blockId->first]
-                                    .getAvailableAmount(attr->first)
-                                    .totalAmount;
+            if (attr->second.loadSharing == LS_DPUF) {
+                setupHWResource(attr->first, attr->second.name, blockId->first, AXI_DONT_CARE,
+                                mainDisp, minorDisp, mConstraintRev);
+            } else if (attr->second.loadSharing == LS_DPUF_AXI) {
+                for (auto axi = AXIPorts.begin(); axi != AXIPorts.end(); ++axi) {
+                    setupHWResource(attr->first, attr->second.name, blockId->first, axi->first,
+                                    mainDisp, minorDisp, mConstraintRev);
                 }
-
-                DisplayTDMInfo::ResourceAmount_t amount = {
-                        0,
-                };
-                amount.totalAmount = total;
-                primaryDisplay->mDisplayTDMInfo[blockId->first].initTDMInfo(amount, attr->first);
-                HDEBUGLOGD(eDebugTDM, "Primary display (block : %d) : %s amount is updated to %d",
-                           blockId->first, attr->second.string(), amount.totalAmount);
+            }
+            else {
+                ALOGE("%s attr[%s] wrong load sharing=%d", __func__, attr->second.name.c_str(),
+                                                           attr->second.loadSharing);
+                return BAD_TYPE;
             }
         }
     }
 
     if (hwcCheckDebugMessages(eDebugTDM)) {
         for (auto &display : mDisplays) {
+            if (!(display->mPlugState == true && display->mPowerModeState.has_value() &&
+                  display->mPowerModeState.value() != (hwc2_power_mode_t)HWC_POWER_MODE_OFF))
+                continue;
             for (auto attr = HWAttrs.begin(); attr != HWAttrs.end(); attr++) {
                 for (auto blockId = DPUBlocks.begin(); blockId != DPUBlocks.end(); blockId++) {
-                    DisplayTDMInfo::ResourceAmount_t amount = {
-                            0,
-                    };
-                    amount = display->mDisplayTDMInfo[blockId->first].getAvailableAmount(
-                            attr->first);
-                    HDEBUGLOGD(eDebugTDM, "%s : [%s] display: %d, block : %d, amount : %d(%s)",
-                               __func__, attr->second.string(), display->mType, blockId->first,
-                               amount.totalAmount, display->isEnabled() ? "used" : "not used");
+                    if (attr->second.loadSharing == LS_DPUF) {
+                        const auto &TDMInfoId = std::make_pair(blockId->first, AXI_DONT_CARE);
+                        int32_t amount = display->mDisplayTDMInfo[TDMInfoId]
+                                                 .getAvailableAmount(attr->first)
+                                                 .totalAmount;
+                        HDEBUGLOGD(eDebugTDM, "%s : [%s] display:%d,block:%d, amount : %d(%s)",
+                                   __func__, attr->second.name.c_str(), display->mDisplayId,
+                                   blockId->first, amount,
+                                   display->isEnabled() ? "used" : "not used");
+                    } else {
+                        for (auto axi = AXIPorts.begin(); axi != AXIPorts.end(); ++axi) {
+                            const auto &TDMInfoId = std::make_pair(blockId->first, axi->first);
+                            int32_t amount = display->mDisplayTDMInfo[TDMInfoId]
+                                                     .getAvailableAmount(attr->first)
+                                                     .totalAmount;
+                            HDEBUGLOGD(eDebugTDM,
+                                       "%s : [%s] display:%d,block:%d,axi:%d, amount:%d(%s)",
+                                       __func__, attr->second.name.c_str(), display->mType,
+                                       blockId->first, axi->first, amount,
+                                       display->isEnabled() ? "used" : "not used");
+                        }
+                    }
                 }
             }
         }
     }
 
-    return 0;
+    return NO_ERROR;
 }
 
-uint32_t ExynosResourceManagerModule::initDisplaysTDMInfo()
-{
-    /*
-     * Initialize as predefined value at table
-     * Primary's resource will be changed at setDisplaysTDMInfo() function
-     */
-    for (auto &display : mDisplays) {
-        for (auto attr = HWAttrs.begin(); attr != HWAttrs.end(); attr++) {
-            for (auto blockId = DPUBlocks.begin(); blockId != DPUBlocks.end(); blockId++) {
-                if (mHWResourceTables->find(
-                            HWResourceIndexes(attr->first, blockId->first, display->mType)) !=
-                    mHWResourceTables->end()) {
-                    DisplayTDMInfo::ResourceAmount_t amount = {
-                            0,
-                    };
-                    amount.totalAmount = mHWResourceTables
-                                                 ->at(HWResourceIndexes(attr->first, blockId->first,
-                                                                        display->mType))
-                                                 .maxAssignedAmount;
-                    display->mDisplayTDMInfo[blockId->first].initTDMInfo(amount, attr->first);
-                    HDEBUGLOGD(eDebugTDM, "%s, [attr:%d] display : %d, block : %d, amount : %d",
-                               __func__, attr->first, display->mType, blockId->first,
-                               amount.totalAmount);
-                }
-            }
-        }
-    }
-
-    return 0;
+uint32_t getSramAmount(tdm_attr_t attr, uint32_t formatProperty, lbWidthIndex_t widthIndex) {
+    auto it = sramAmountMap.find(sramAmountParams(attr, formatProperty, widthIndex));
+    return (it != sramAmountMap.end()) ? it->second : 0;
 }
 
 uint32_t ExynosResourceManagerModule::calculateHWResourceAmount(ExynosDisplay *display,
@@ -251,10 +266,8 @@ uint32_t ExynosResourceManagerModule::calculateHWResourceAmount(ExynosDisplay *d
         layer->setExynosImage(src_img, dst_img);
     }
 
-    HDEBUGLOGD(eDebugTDM, "mppSrc(%p) SRAM calculation start", mppSrc->mSrcImg.bufferHandle);
-
     int32_t transform = mppSrc->mSrcImg.transform;
-    int32_t compressed = mppSrc->mSrcImg.compressed;
+    int32_t compressType = mppSrc->mSrcImg.compressionInfo.type;
     bool rotation = (transform & HAL_TRANSFORM_ROT_90) ? true : false;
 
     int32_t width = mppSrc->mSrcImg.w;
@@ -269,7 +282,7 @@ uint32_t ExynosResourceManagerModule::calculateHWResourceAmount(ExynosDisplay *d
     /** To find index **/
     uint32_t formatIndex = 0;
 
-    lbWidthIndex_t widthIndex;
+    lbWidthIndex_t widthIndex = LB_W_3073_INF;
 
     auto findWidthIndex = [&](int32_t w) -> lbWidthIndex_t {
         for (auto it = LB_WIDTH_INDEX_MAP.begin(); it != LB_WIDTH_INDEX_MAP.end(); it++) {
@@ -284,38 +297,24 @@ uint32_t ExynosResourceManagerModule::calculateHWResourceAmount(ExynosDisplay *d
     if (rotation) {
         width = height;
         /* Rotation amount, Only YUV rotation is supported */
-        if (isFormatSBWC(format)) {
+        if (compressType == COMP_TYPE_SBWC) {
             /* Y and UV width should be aligned and should get sram for each Y and UV */
             int32_t width_y = pixel_align(width + kSramSBWCRotWidthAlign, kSramSBWCRotWidthAlign);
             int32_t width_c =
                     pixel_align(width / 2 + kSramSBWCRotWidthAlign, kSramSBWCRotWidthAlign);
-            widthIndex = findWidthIndex(width_y);
-            if (sramAmountMap.find(sramAmountParams(TDM_ATTR_ROT_90, SBWC_Y, widthIndex)) !=
-                sramAmountMap.end())
-                SRAMtotal +=
-                        sramAmountMap.at(sramAmountParams(TDM_ATTR_ROT_90, SBWC_Y, widthIndex));
-            widthIndex = findWidthIndex(width_c * 2);
-            if (sramAmountMap.find(sramAmountParams(TDM_ATTR_ROT_90, SBWC_UV, widthIndex)) !=
-                sramAmountMap.end())
-                SRAMtotal +=
-                        sramAmountMap.at(sramAmountParams(TDM_ATTR_ROT_90, SBWC_UV, widthIndex));
+            SRAMtotal += getSramAmount(TDM_ATTR_ROT_90, SBWC_Y, findWidthIndex(width_y));
+            SRAMtotal += getSramAmount(TDM_ATTR_ROT_90, SBWC_UV, findWidthIndex(width_c * 2));
         } else {
             /* sramAmountMap has SRAM for both Y and UV */
             widthIndex = findWidthIndex(width);
-            if (sramAmountMap.find(sramAmountParams(TDM_ATTR_ROT_90, NON_SBWC_Y | formatBPP,
-                                                    widthIndex)) != sramAmountMap.end())
-                SRAMtotal += sramAmountMap.at(
-                        sramAmountParams(TDM_ATTR_ROT_90, NON_SBWC_Y | formatBPP, widthIndex));
-            if (sramAmountMap.find(sramAmountParams(TDM_ATTR_ROT_90, NON_SBWC_UV | formatBPP,
-                                                    widthIndex)) != sramAmountMap.end())
-                SRAMtotal += sramAmountMap.at(
-                        sramAmountParams(TDM_ATTR_ROT_90, NON_SBWC_UV | formatBPP, widthIndex));
+            SRAMtotal += getSramAmount(TDM_ATTR_ROT_90, NON_SBWC_Y | formatBPP, widthIndex);
+            SRAMtotal += getSramAmount(TDM_ATTR_ROT_90, NON_SBWC_UV | formatBPP, widthIndex);
         }
         HDEBUGLOGD(eDebugTDM, "+ rotation : %d", SRAMtotal);
     } else {
-        if (isFormatSBWC(format)) {
+        if (compressType == COMP_TYPE_SBWC) {
             width = pixel_align(width + kSramSBWCWidthMargin, kSramSBWCWidthAlign);
-        } else if (compressed) {
+        } else if (compressType == COMP_TYPE_AFBC) {
             /* Align for 8,4Byte/pixel formats */
             if (formatToBpp(format) > 16) {
                 width = pixel_align(width + kSramAFBC8B4BMargin, kSramAFBC8B4BAlign);
@@ -327,23 +326,16 @@ uint32_t ExynosResourceManagerModule::calculateHWResourceAmount(ExynosDisplay *d
         widthIndex = findWidthIndex(width);
 
         /* AFBC amount */
-        if (compressed) {
+        if (compressType == COMP_TYPE_AFBC) {
             formatIndex = (isFormatRgb(format) ? RGB : 0) | formatBPP;
-            if (sramAmountMap.find(sramAmountParams(TDM_ATTR_AFBC, formatIndex, widthIndex)) !=
-                sramAmountMap.end())
-                SRAMtotal +=
-                        sramAmountMap.at(sramAmountParams(TDM_ATTR_AFBC, formatIndex, widthIndex));
+            SRAMtotal += getSramAmount(TDM_ATTR_AFBC, formatIndex, widthIndex);
             HDEBUGLOGD(eDebugTDM, "+ AFBC : %d", SRAMtotal);
         }
 
         /* SBWC amount */
-        if (isFormatSBWC(format)) {
-            if (sramAmountMap.find(sramAmountParams(TDM_ATTR_SBWC, SBWC_Y, widthIndex)) !=
-                sramAmountMap.end())
-                SRAMtotal += sramAmountMap.at(sramAmountParams(TDM_ATTR_SBWC, SBWC_Y, widthIndex));
-            if (sramAmountMap.find(sramAmountParams(TDM_ATTR_SBWC, SBWC_UV, widthIndex)) !=
-                sramAmountMap.end())
-                SRAMtotal += sramAmountMap.at(sramAmountParams(TDM_ATTR_SBWC, SBWC_UV, widthIndex));
+        if (compressType == COMP_TYPE_SBWC) {
+            SRAMtotal += getSramAmount(TDM_ATTR_SBWC, SBWC_Y, widthIndex);
+            SRAMtotal += getSramAmount(TDM_ATTR_SBWC, SBWC_UV, widthIndex);
             HDEBUGLOGD(eDebugTDM, "+ SBWC : %d", SRAMtotal);
         }
     }
@@ -351,9 +343,7 @@ uint32_t ExynosResourceManagerModule::calculateHWResourceAmount(ExynosDisplay *d
     /* ITP (CSC) amount */
     if (isFormatYUV(format)) {
         /** ITP has no size difference, Use width index as LB_W_3073_INF **/
-        if (sramAmountMap.find(sramAmountParams(TDM_ATTR_ITP, formatBPP, LB_W_3073_INF)) !=
-            sramAmountMap.end())
-            SRAMtotal += sramAmountMap.at(sramAmountParams(TDM_ATTR_ITP, formatBPP, LB_W_3073_INF));
+        SRAMtotal += getSramAmount(TDM_ATTR_ITP, formatBPP, LB_W_3073_INF);
         HDEBUGLOGD(eDebugTDM, "+ YUV : %d", SRAMtotal);
     }
 
@@ -378,10 +368,7 @@ uint32_t ExynosResourceManagerModule::calculateHWResourceAmount(ExynosDisplay *d
             formatIndex = FORMAT_YUV_MASK;
 
         /** Scale has no size difference, Use width index as LB_W_3073_INF **/
-        if (sramAmountMap.find(sramAmountParams(TDM_ATTR_SCALE, formatIndex, LB_W_3073_INF)) !=
-            sramAmountMap.end())
-            SRAMtotal +=
-                    sramAmountMap.at(sramAmountParams(TDM_ATTR_SCALE, formatIndex, LB_W_3073_INF));
+        SRAMtotal += getSramAmount(TDM_ATTR_SCALE, formatIndex, LB_W_3073_INF);
         HDEBUGLOGD(eDebugTDM, "+ Scale : %d", SRAMtotal);
     }
 
@@ -419,9 +406,9 @@ int32_t ExynosResourceManagerModule::otfMppReordering(ExynosDisplay *display,
             : (needHdrProcessing(display, src, dst) ? ORDER_WCG : ORDER_AXI);
 
     int usedAFBCCount[DPU_BLOCK_CNT] = {0};
-    int usedWCGCount[DPU_BLOCK_CNT] = {0};
+    int usedWCGCount[DPU_BLOCK_CNT * AXI_PORT_MAX_CNT] = {0};
     int usedBlockCount[DPU_BLOCK_CNT] = {0};
-    int usedAXIPortCount[AXI_PORT_CNT] = {0};
+    int usedAXIPortCount[AXI_PORT_MAX_CNT] = {0};
 
     auto orderPolicy = [&](const void *lhs, const void *rhs) -> bool {
         if (lhs == NULL || rhs == NULL) {
@@ -455,8 +442,10 @@ int32_t ExynosResourceManagerModule::otfMppReordering(ExynosDisplay *display,
             if (l->mAttr & MPP_ATTR_WCG) {
                 /* If layer is WCG, DPU block that WCG HW block belongs
                  * which has not been used much should be placed in the front */
-                if (usedWCGCount[l->mHWBlockId] != usedWCGCount[r->mHWBlockId])
-                    return usedWCGCount[l->mHWBlockId] < usedWCGCount[r->mHWBlockId];
+                if (usedWCGCount[l->mHWBlockId * AXI_PORT_MAX_CNT + l->mAXIPortId] !=
+                    usedWCGCount[r->mHWBlockId * AXI_PORT_MAX_CNT + r->mAXIPortId])
+                    return usedWCGCount[l->mHWBlockId * AXI_PORT_MAX_CNT + l->mAXIPortId] <
+                        usedWCGCount[r->mHWBlockId * AXI_PORT_MAX_CNT + r->mAXIPortId];
             }
         }
 
@@ -509,7 +498,7 @@ int32_t ExynosResourceManagerModule::otfMppReordering(ExynosDisplay *display,
             }
 
             HDEBUGLOGD(eDebugLoadBalancing, "%s: %s is assigned (AFBC:%d, WCG:%d), is %s", __func__,
-                       mpp->mName.string(), isAFBC, isWCG,
+                       mpp->mName.c_str(), isAFBC, isWCG,
                        (mppSrc->mSourceType == MPP_SOURCE_LAYER) ? "Layer" : "Client Target");
             usedBlockCount[bId]++;
             usedAXIPortCount[aId]++;
@@ -525,13 +514,15 @@ int32_t ExynosResourceManagerModule::otfMppReordering(ExynosDisplay *display,
 
     std::sort(otfMPPs.begin(), otfMPPs.end(), orderPolicy);
 
-    String8 after;
-    for (uint32_t i = 0; i < otfMPPs.size(); i++) {
-        ExynosMPPModule *mpp = (ExynosMPPModule *)otfMPPs[i];
-        after.appendFormat("%s) ->", mpp->mName.string());
-    }
+    if (hwcCheckDebugMessages(eDebugLoadBalancing)) {
+        String8 after;
+        for (uint32_t i = 0; i < otfMPPs.size(); i++) {
+            ExynosMPPModule *mpp = (ExynosMPPModule *)otfMPPs[i];
+            after.appendFormat("(%s) -> ", mpp->mName.c_str());
+        }
 
-    HDEBUGLOGD(eDebugLoadBalancing, "%s %p, %s", __func__, src.bufferHandle, after.string());
+        ALOGD("%s %p, %s", __func__, src.bufferHandle, after.c_str());
+    }
 
     return 0;
 }
@@ -555,27 +546,46 @@ bool ExynosResourceManagerModule::isOverlapped(ExynosDisplay *display, ExynosMPP
     return false;
 }
 
-uint32_t ExynosResourceManagerModule::getAmounts(ExynosDisplay *display, ExynosMPP *otfMPP,
-                                                 uint32_t currentBlockId, ExynosMPPSource *compare,
-                                                 ExynosMPPSource *current,
-                                                 std::map<tdm_attr_t, uint32_t> &amounts)
-{
-    uint32_t blockId = otfMPP->getHWBlockId();
-    if ((currentBlockId == blockId) && (isOverlapped(display, current, compare))) {
+uint32_t ExynosResourceManagerModule::getAmounts(ExynosDisplay* display, uint32_t currentBlockId,
+                                                 uint32_t currentAXIId, ExynosMPP* compOtfMPP,
+                                                 ExynosMPPSource* curSrc, ExynosMPPSource* compSrc,
+                                                 std::array<uint32_t, TDM_ATTR_MAX>& DPUFAmounts,
+                                                 std::array<uint32_t, TDM_ATTR_MAX>& AXIAmounts) {
+    const uint32_t blockId = compOtfMPP->getHWBlockId();
+    const uint32_t AXIId = compOtfMPP->getAXIPortId();
+    if (currentBlockId == blockId && isOverlapped(display, curSrc, compSrc)) {
         String8 log;
         if (hwcCheckDebugMessages(eDebugTDM)) {
-            log.appendFormat("%s", otfMPP->mName.string());
+            log.appendFormat("%s", compOtfMPP->mName.c_str());
         }
         for (auto attr = HWAttrs.begin(); attr != HWAttrs.end(); attr++) {
-            uint32_t compareAmount = compare->getHWResourceAmount(attr->first);
+            uint32_t compareAmount = compSrc->getHWResourceAmount(attr->first);
             if (hwcCheckDebugMessages(eDebugTDM)) {
-                log.appendFormat(", attr %s %d(+ %d)", attr->second.string(), amounts[attr->first],
-                                 compareAmount);
+                log.appendFormat(", attr %s DPUF-%d(+ %d)", attr->second.name.c_str(),
+                                 DPUFAmounts[attr->first], compareAmount);
             }
-            amounts[attr->first] += compareAmount;
+            DPUFAmounts[attr->first] += compareAmount;
+            if (attr->second.loadSharing == LS_DPUF_AXI && currentAXIId == AXIId) {
+                if (hwcCheckDebugMessages(eDebugTDM)) {
+                    log.appendFormat(",AXI-%d(+ %d)", AXIAmounts[attr->first], compareAmount);
+                }
+                AXIAmounts[attr->first] += compareAmount;
+            }
         }
-        HDEBUGLOGD(eDebugTDM, "%s %s", __func__, log.string());
+        HDEBUGLOGD(eDebugTDM, "%s %s", __func__, log.c_str());
     }
 
     return 0;
+}
+
+bool ExynosResourceManagerModule::isAssignable(ExynosMPP* candidateMPP, ExynosDisplay* display,
+                                               struct exynos_image& src, struct exynos_image& dst,
+                                               ExynosMPPSource* mppSrc) {
+    if (display != nullptr && candidateMPP != nullptr &&
+        display->mType == HWC_DISPLAY_EXTERNAL &&
+        !(candidateMPP->mPhysicalType == MPP_DPP_VGRFS && candidateMPP->mPhysicalIndex == 0)) {
+        return false;
+    }
+    return gs201::ExynosResourceManagerModule::isAssignable(candidateMPP, display, src, dst,
+                                                            mppSrc);
 }
